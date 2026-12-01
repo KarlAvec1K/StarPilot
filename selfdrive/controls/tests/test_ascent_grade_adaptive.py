@@ -191,6 +191,35 @@ def test_learner_updates_shadow_residual_only_after_repeated_clean_deficit():
   assert "AscentGradeLearning" in params.values
 
 
+def test_learner_persistence_failure_does_not_interrupt_planner_update():
+  class FailingParams(MemoryParams):
+    def put_nonblocking(self, key, value):
+      raise RuntimeError("unknown Params key")
+
+  learner = GradeLearner(FailingParams(), "SUBARU_ASCENT", "comma-1")
+
+  result = observe_clean_deficit(learner, 10.0)
+
+  assert result.eligible
+  assert result.learned_residual_mps2 == pytest.approx(0.01)
+
+
+def test_learner_missing_runtime_params_keys_disables_optional_learning_safely():
+  class MissingParamsKeys(MemoryParams):
+    def get_bool(self, key, default=False):
+      raise RuntimeError("unknown Params key")
+
+    def get(self, key, encoding=None, default=None):
+      raise RuntimeError("unknown Params key")
+
+  learner = GradeLearner(MissingParamsKeys(), "SUBARU_ASCENT", "comma-1")
+
+  assert not learner.application_enabled
+  assert learner.load_reason == "params_unavailable"
+  assert learner.persistence_error == "RuntimeError"
+  assert observe_clean_deficit(learner, 10.0).eligible
+
+
 def test_learner_caps_residual_and_does_not_update_above_ceiling():
   params = MemoryParams()
   learner = GradeLearner(params, "SUBARU_ASCENT", "comma-1")

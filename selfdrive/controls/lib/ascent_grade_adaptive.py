@@ -67,7 +67,13 @@ class GradeLearner:
     vehicle_fingerprint = str(vehicle_fingerprint or "").strip()
     device_id = str(device_id or "").strip()
     self.identity = _learning_identity(vehicle_fingerprint, device_id) if vehicle_fingerprint and device_id else ""
-    self.application_enabled = bool(params.get_bool(LEARNING_ENABLED_PARAMS_KEY, default=False))
+    self.persistence_error = ""
+    try:
+      self.application_enabled = bool(params.get_bool(LEARNING_ENABLED_PARAMS_KEY, default=False))
+    except Exception as e:
+      # The learner is optional; stale runtime Params schemas must not affect control.
+      self.application_enabled = False
+      self.persistence_error = type(e).__name__
     self.streak_by_cell: dict[str, float] = {}
     self.data = {"schema": LEARNING_SCHEMA, "identity": self.identity, "cells": {}}
     self.load_reason = "empty"
@@ -79,6 +85,11 @@ class GradeLearner:
       return
     try:
       encoded = self.params.get(LEARNING_PARAMS_KEY, encoding="utf-8") or "{}"
+    except Exception as e:
+      self.load_reason = "params_unavailable"
+      self.persistence_error = type(e).__name__
+      return
+    try:
       loaded = json.loads(encoded)
       if not isinstance(loaded, dict) or loaded.get("schema") != LEARNING_SCHEMA:
         self.load_reason = "invalid_schema"
@@ -123,8 +134,10 @@ class GradeLearner:
     try:
       payload = json.dumps(self.data, separators=(",", ":"), sort_keys=True, allow_nan=False)
       self.params.put_nonblocking(LEARNING_PARAMS_KEY, payload)
-    except (TypeError, ValueError, AttributeError):
-      pass
+    except Exception as e:
+      # Shadow learning must never take down plannerd when optional Params
+      # persistence is unavailable, such as when runtime bindings are stale.
+      self.persistence_error = type(e).__name__
 
   def _get_cell(self, speed_mps: float, grade_accel_mps2: float):
     key = _cell_key(speed_mps, grade_accel_mps2)
