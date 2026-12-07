@@ -43,7 +43,7 @@ sys.modules["cereal"] = _module(
   log=SimpleNamespace(
     LaneChangeState=LaneChangeState,
     LaneChangeDirection=LaneChangeDirection,
-    LongitudinalPersonality=SimpleNamespace(aggressive=0),
+    LongitudinalPersonality=SimpleNamespace(aggressive=0, standard=1, relaxed=2),
   ),
 )
 sys.modules["openpilot.common.constants"] = _module(
@@ -188,6 +188,18 @@ def test_master_toggle_disables_following_document_override():
   controller.update(True, 10.0, _sm(), toggles)
 
   assert controller.t_follow == pytest.approx(1.45)
+
+
+def test_ascent_standard_follow_uses_vehicle_highway_baseline_when_custom_profiles_are_off():
+  toggles = _toggles(_document())
+  toggles.custom_personalities = False
+  toggles.standard_follow = [1.45, 0.84]
+  controller = StarPilotFollowing(_planner())
+
+  controller.update(True, 100.0 / 3.6, _sm(personality=Personality.standard, car_fingerprint="SUBARU_ASCENT"), toggles)
+
+  expected = 1.45 + (0.84 - 1.45) * ((100.0 / 1.609344 - 45.0) / (70.0 - 45.0))
+  assert controller.t_follow == pytest.approx(expected)
 
 
 @pytest.mark.parametrize(

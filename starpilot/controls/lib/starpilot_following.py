@@ -6,7 +6,9 @@ from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.lib.lead_behavior import should_disable_far_lead_throttle
 from openpilot.selfdrive.controls.lib.longitudinal_vehicle_tunes import get_far_lead_coast_headway_floor
-from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import COMFORT_BRAKE, LEAD_DANGER_FACTOR, desired_follow_distance, get_jerk_factor, get_T_FOLLOW
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import (
+  COMFORT_BRAKE, LEAD_DANGER_FACTOR, desired_follow_distance, get_jerk_factor, get_T_FOLLOW,
+)
 
 from openpilot.starpilot.common.longitudinal_personality_profiles import active_personality_id, interpolate_category_curve, resolve_personality_category
 from openpilot.starpilot.common.ascent_longitudinal_defaults import (
@@ -138,6 +140,21 @@ class StarPilotFollowing:
               ],
             )
             self.t_follow = base + float(delta)
+        elif personality == log.LongitudinalPersonality.standard:
+          try:
+            car_params = sm["carParams"]
+          except KeyError:
+            car_params = None
+          if is_ascent_fingerprint(getattr(car_params, "carFingerprint", "")):
+            # The generic helper returns a fixed 1.45 s when custom profiles
+            # are disabled, bypassing the Ascent's shorter highway baseline.
+            configured = starpilot_toggles.standard_follow
+            if not isinstance(configured, (list, tuple)):
+              configured = (
+                ASCENT_FOLLOW_DEFAULTS["StandardFollow"],
+                ASCENT_FOLLOW_DEFAULTS["StandardFollowHigh"],
+              )
+            self.t_follow = float(np.interp(v_ego, PERSONALITY_BP, configured))
     else:
       self.base_acceleration_jerk = 0
       self.base_danger_jerk = 0
