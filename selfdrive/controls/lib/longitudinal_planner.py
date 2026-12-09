@@ -23,6 +23,10 @@ from openpilot.selfdrive.controls.lib.ascent_grade_adaptive import (
   is_close_lead,
   is_sample_eligible,
 )
+from openpilot.selfdrive.controls.lib.ascent_speed_tracking import (
+  get_ascent_speed_catchup_floor,
+  limit_ascent_lead_accel_rise,
+)
 from openpilot.selfdrive.controls.lib.lead_behavior import is_radarless_matched_follow_window
 from openpilot.selfdrive.controls.lib.lead_follow_policy import apply as apply_follow_policy
 from openpilot.selfdrive.controls.lib.lead_follow_policy import is_nonurgent_duplicate_vision_follow
@@ -3293,6 +3297,63 @@ class LongitudinalPlanner:
     if accord_stop_go_target < output_a_target:
       self.a_desired = min(self.a_desired, accord_stop_go_target)
       output_a_target = accord_stop_go_target
+
+    ascent_catchup_floor = get_ascent_speed_catchup_floor(
+      scene_v_ego,
+      v_cruise,
+      is_ascent=self.CP.carFingerprint == "SUBARU_ASCENT",
+      longitudinal_active=bool(self.CP.openpilotLongitudinalControl and sm["selfdriveState"].enabled and not long_control_off),
+      acc_mode=bool(self.mode == "acc" and self.mpc.mode == "acc" and not experimental_mode),
+      source_is_cruise=self.mpc.source == "cruise",
+      no_lead=bool(
+        not lead_control_active and
+        not self.lead_one.status and
+        not self.lead_two.status
+      ),
+      allow_throttle=self.allow_throttle,
+      turn_limited=bool(accel_limits_turns[1] < accel_limits[1] - 0.05),
+      stop_active=bool(
+        output_should_stop or
+        vision_low_speed_stop_active or
+        depart_safety_veto or
+        radar_gap_settle_active or
+        self.fcw or
+        sm["controlsState"].longControlState == LongCtrlState.stopping or
+        sm["modelV2"].action.shouldStop or
+        getattr(sm["starpilotPlan"], "forcingStop", False) or
+        float(getattr(sm["starpilotPlan"], "approachStopLength", 0.0)) > 0.0 or
+        getattr(sm["starpilotPlan"], "stopSignConfirmed", False)
+      ),
+      red_light=bool(getattr(sm["starpilotPlan"], "redLight", False)),
+      brake_pressed=bool(getattr(sm["carState"], "brakePressed", False)),
+      gas_pressed=driver_accel_pressed,
+      force_decel=force_slow_decel,
+      current_accel=output_a_target,
+      max_accel=output_accel_max,
+    )
+    if ascent_catchup_floor is not None and output_a_target < ascent_catchup_floor:
+      output_a_target = ascent_catchup_floor
+      self.a_desired = max(self.a_desired, ascent_catchup_floor)
+
+    ascent_lead_release_enabled = bool(
+      self.CP.carFingerprint == "SUBARU_ASCENT" and
+      self.CP.openpilotLongitudinalControl and
+      sm["selfdriveState"].enabled and not long_control_off and
+      not experimental_mode and
+      (lead_control_active or self.lead_one.status or self.lead_two.status) and
+      not output_should_stop and not vision_low_speed_stop_active and
+      not self.fcw and not force_slow_decel and
+      not getattr(sm["starpilotPlan"], "forcingStop", False) and
+      not getattr(sm["starpilotPlan"], "redLight", False) and
+      not getattr(sm["modelV2"].action, "shouldStop", False) and
+      not getattr(sm["carState"], "brakePressed", False) and not driver_accel_pressed
+    )
+    output_a_target = limit_ascent_lead_accel_rise(
+      prev_output_a_target,
+      output_a_target,
+      self.dt,
+      ascent_lead_release_enabled,
+    )
 
     self.output_a_target = output_a_target
     self.output_should_stop = bool(output_should_stop or vision_low_speed_stop_active)

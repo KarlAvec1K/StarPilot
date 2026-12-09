@@ -17,6 +17,8 @@ from opendbc.car.ford.interface import CarInterface as FordCarInterface
 from opendbc.car.ford.values import CAR as FORD_CAR
 from opendbc.car.toyota.interface import CarInterface as ToyotaCarInterface
 from opendbc.car.toyota.values import CAR as TOYOTA_CAR
+from opendbc.car.subaru.interface import CarInterface as SubaruCarInterface
+from opendbc.car.subaru.values import CAR as SUBARU_CAR
 import openpilot.selfdrive.controls.lib.longitudinal_planner as longitudinal_planner_module
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N
@@ -424,6 +426,11 @@ def test_niro_ev_far_follow_slew_is_vehicle_specific_and_preserves_urgent_brakin
   planner.lead_one.vLead = 10.0
   assert planner.get_vehicle_far_follow_slew_target(16.0, release, -1.5, False, False) == pytest.approx(-1.5)
   assert not planner.far_follow_output_slew_active
+
+
+def test_ascent_far_follow_slew_is_enabled_and_vehicle_specific():
+  CP = SubaruCarInterface.get_non_essential_params(SUBARU_CAR.SUBARU_ASCENT)
+  assert get_far_follow_output_slew_rates(CP) == pytest.approx((2.0, 1.25))
 
 
 def niro_curved_follow_scene():
