@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from openpilot.selfdrive.controls.lib.lead_follow_policy import apply
+from openpilot.selfdrive.controls.lib.lead_follow_policy import apply, ascent_pace_match_enabled
 
 
 def lead(*, d_rel=40.0, v_lead=20.0, a_lead=0.0, radar=False, model_prob=0.99, y_rel=0.0):
@@ -19,7 +19,7 @@ def lead(*, d_rel=40.0, v_lead=20.0, a_lead=0.0, radar=False, model_prob=0.99, y
 
 def run(lead_one, *, lead_two=None, source="lead0", active=True, v_ego=20.0,
         previous=0.0, raw=0.0, post_departure=False, blocked=False, panic=False,
-        t_follow=1.45, ascent_creep=False):
+        t_follow=1.45, ascent_creep=False, ascent_pace_match=False):
   return apply(
     lead_one,
     lead_two or SimpleNamespace(status=False),
@@ -34,6 +34,7 @@ def run(lead_one, *, lead_two=None, source="lead0", active=True, v_ego=20.0,
     blocked=blocked,
     panic_bypass=panic,
     ascent_creep=ascent_creep,
+    ascent_pace_match=ascent_pace_match,
   )
 
 
@@ -174,3 +175,62 @@ def test_ascent_low_speed_creep_is_opt_in_and_rejects_unstable_leads():
   assert ordinary_car.accel_cap is None
   assert braking_lead.target == pytest.approx(0.6)
   assert braking_lead.accel_cap is None
+
+
+def test_ascent_pace_match_caps_positive_acceleration_when_lead_is_slower():
+  result = run(lead(d_rel=65.0, v_lead=22.0, radar=True), v_ego=24.0,
+               raw=0.55, ascent_pace_match=True)
+
+  assert result.accel_cap == pytest.approx(0.0)
+  assert result.target == pytest.approx(0.0)
+
+
+def test_ascent_pace_match_scales_acceleration_to_lead_speed_difference():
+  result = run(lead(d_rel=100.0, v_lead=25.0, radar=True), v_ego=24.0,
+               raw=1.0, ascent_pace_match=True)
+
+  assert result.accel_cap == pytest.approx(0.60)
+  assert result.target == pytest.approx(0.60)
+
+
+def test_ascent_pace_match_never_reduces_braking_or_bypasses_stops():
+  braking = run(lead(d_rel=35.0, v_lead=22.0, a_lead=-1.0, radar=True), v_ego=24.0,
+                raw=-0.8, ascent_pace_match=True)
+  stopped = run(lead(d_rel=35.0, v_lead=22.0, radar=True), v_ego=24.0,
+               raw=0.55, ascent_pace_match=True, blocked=True)
+
+  assert braking.target == pytest.approx(-0.8)
+  assert stopped.lead is None
+  assert stopped.target == pytest.approx(0.55)
+
+
+def test_ascent_pace_match_is_opt_in():
+  unmodified = run(lead(d_rel=65.0, v_lead=22.0, radar=True), v_ego=24.0, raw=0.55)
+
+  assert unmodified.accel_cap is None
+  assert unmodified.target == pytest.approx(0.55)
+
+
+@pytest.mark.parametrize("car_fingerprint, longitudinal, expected", [
+  ("SUBARU_ASCENT", True, True),
+  ("SUBARU_ASCENT", False, False),
+  ("HONDA_CIVIC", True, False),
+])
+def test_ascent_pace_match_vehicle_gate(car_fingerprint, longitudinal, expected):
+  assert ascent_pace_match_enabled(car_fingerprint, longitudinal) is expected
+
+
+def test_ascent_pace_match_requires_confident_vision_lead_and_street_speed():
+  low_confidence = run(lead(d_rel=65.0, v_lead=22.0, model_prob=0.90), v_ego=24.0,
+                       raw=0.55, ascent_pace_match=True)
+  invalid_confidence = run(lead(d_rel=65.0, v_lead=22.0, model_prob=float("nan")), v_ego=24.0,
+                           raw=0.55, ascent_pace_match=True)
+  low_speed = run(lead(d_rel=30.0, v_lead=5.0, radar=True), v_ego=7.0,
+                  raw=0.55, ascent_pace_match=True)
+
+  assert low_confidence.accel_cap is None
+  assert low_confidence.target == pytest.approx(0.55)
+  assert invalid_confidence.accel_cap is None
+  assert invalid_confidence.target == pytest.approx(0.55)
+  assert low_speed.accel_cap is None
+  assert low_speed.target == pytest.approx(0.55)

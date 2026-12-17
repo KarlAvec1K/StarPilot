@@ -38,6 +38,12 @@ ASCENT_CREEP_MIN_MODEL_PROB = 0.98
 ASCENT_CREEP_GAP_ERROR_MIN = -0.5
 ASCENT_CREEP_GAP_ERROR_MAX = 2.5
 ASCENT_CREEP_ACCEL_CAP = 0.18
+ASCENT_PACE_MATCH_MIN_SPEED = 8.0
+ASCENT_PACE_MATCH_MIN_MODEL_PROB = 0.95
+ASCENT_PACE_MATCH_MAX_LEAD_BRAKE = 0.35
+ASCENT_PACE_MATCH_SPEED_GAIN = 0.60
+ASCENT_PACE_MATCH_MAX_ACCEL = 0.60
+ASCENT_PACE_MATCH_SPEED_DEADBAND = 0.15
 
 
 @dataclass(frozen=True)
@@ -46,6 +52,10 @@ class FollowResult:
   accel_cap: float | None
   brake_floor: float | None
   target: float
+
+
+def ascent_pace_match_enabled(car_fingerprint: str, openpilot_longitudinal_control: bool) -> bool:
+  return str(car_fingerprint) == "SUBARU_ASCENT" and bool(openpilot_longitudinal_control)
 
 
 def _lead_brake(lead) -> float:
@@ -228,9 +238,30 @@ def _ascent_creep_accel_cap(lead, v_ego: float, t_follow: float, target: float) 
   return min(float(target), ASCENT_CREEP_ACCEL_CAP)
 
 
+def _ascent_pace_match_accel_cap(lead, v_ego: float) -> float | None:
+  """Cap positive Ascent follow acceleration to the selected lead's pace."""
+  if lead is None or not lead.status or float(v_ego) < ASCENT_PACE_MATCH_MIN_SPEED:
+    return None
+  lead_accel = float(getattr(lead, "aLeadK", 0.0))
+  if not np.isfinite(lead_accel) or max(0.0, -lead_accel) > ASCENT_PACE_MATCH_MAX_LEAD_BRAKE:
+    return None
+  if not bool(getattr(lead, "radar", False)):
+    lead_prob = _lead_prob(lead)
+    if not np.isfinite(lead_prob) or lead_prob < ASCENT_PACE_MATCH_MIN_MODEL_PROB:
+      return None
+
+  relative_speed = float(lead.vLead) - float(v_ego)
+  if not np.isfinite(relative_speed):
+    return None
+  if relative_speed <= ASCENT_PACE_MATCH_SPEED_DEADBAND:
+    return 0.0
+  return min(ASCENT_PACE_MATCH_MAX_ACCEL, ASCENT_PACE_MATCH_SPEED_GAIN * relative_speed)
+
+
 def apply(lead_one, lead_two, *, source: str, active: bool, v_ego: float, t_follow: float,
           previous_target: float, raw_target: float, tracking: bool, post_departure: bool,
-          blocked: bool, panic_bypass: bool, ascent_creep: bool = False) -> FollowResult:
+          blocked: bool, panic_bypass: bool, ascent_creep: bool = False,
+          ascent_pace_match: bool = False) -> FollowResult:
   if blocked or panic_bypass or post_departure:
     return FollowResult(None, None, None, float(raw_target))
 
@@ -240,6 +271,10 @@ def apply(lead_one, lead_two, *, source: str, active: bool, v_ego: float, t_foll
 
   cap = _catchup_cap(lead, v_ego, t_follow, source=source, tracking=tracking,
                      post_departure=post_departure)
+  if ascent_pace_match:
+    pace_match_cap = _ascent_pace_match_accel_cap(lead, v_ego)
+    if pace_match_cap is not None:
+      cap = pace_match_cap if cap is None else min(cap, pace_match_cap)
   floor = _matched_brake_floor(lead, v_ego, t_follow)
   target = float(raw_target)
   if floor is not None:

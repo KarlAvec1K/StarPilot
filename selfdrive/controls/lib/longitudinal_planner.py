@@ -28,7 +28,7 @@ from openpilot.selfdrive.controls.lib.ascent_speed_tracking import (
   limit_ascent_lead_accel_rise,
 )
 from openpilot.selfdrive.controls.lib.lead_behavior import is_radarless_matched_follow_window
-from openpilot.selfdrive.controls.lib.lead_follow_policy import apply as apply_follow_policy
+from openpilot.selfdrive.controls.lib.lead_follow_policy import apply as apply_follow_policy, ascent_pace_match_enabled
 from openpilot.selfdrive.controls.lib.lead_follow_policy import is_nonurgent_duplicate_vision_follow
 from openpilot.selfdrive.controls.lib.longitudinal_vehicle_tunes import (
   get_planner_v_ego,
@@ -3075,6 +3075,10 @@ class LongitudinalPlanner:
       blocked=bool(output_should_stop or vision_low_speed_stop_active or close_lead_caps),
       panic_bypass=panic_bypass,
       ascent_creep=self.CP.carFingerprint == "SUBARU_ASCENT",
+      ascent_pace_match=ascent_pace_match_enabled(
+        self.CP.carFingerprint,
+        getattr(self.CP, "openpilotLongitudinalControl", False),
+      ),
     )
     comfort_follow_lead = follow_result.lead
     comfort_lead = follow_result.lead
