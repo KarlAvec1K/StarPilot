@@ -644,7 +644,12 @@ class LongitudinalMpc:
     v_ego = self.x0[1]
     lead_active = lead is not None and lead.status and tracking_lead
     if lead_active:
-      model_lead_xv = build_model_lead_trajectory(model_lead, lead, v_ego)
+      # A model lead trajectory uses the raw current lead speed/distance as its
+      # horizon-zero anchor. In a qualified non-urgent duplicate-vision scene,
+      # use the existing temporal filter instead so one-frame vision jumps do
+      # not bypass the comfort path. The planner disables this flag on panic.
+      smooth_vision_pair = smooth_duplicate_vision and not bool(getattr(lead, "radar", False))
+      model_lead_xv = None if smooth_vision_pair else build_model_lead_trajectory(model_lead, lead, v_ego)
       if model_lead_xv is not None:
         if self.sync_model_lead_filters:
           a_lead = soften_far_radar_lead_accel(
