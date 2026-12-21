@@ -44,6 +44,8 @@ ASCENT_PACE_MATCH_MAX_LEAD_BRAKE = 0.35
 ASCENT_PACE_MATCH_SPEED_GAIN = 0.60
 ASCENT_PACE_MATCH_MAX_ACCEL = 0.60
 ASCENT_PACE_MATCH_SPEED_DEADBAND = 0.15
+ASCENT_MATCHED_MIN_SPEED = 8.0
+ASCENT_MATCHED_MIN_MODEL_PROB = 0.95
 
 
 @dataclass(frozen=True)
@@ -70,20 +72,25 @@ def _headway(lead, v_ego: float) -> float:
   return float(lead.dRel) / max(float(v_ego), 1e-3)
 
 
-def _matched(lead, v_ego: float, t_follow: float) -> bool:
-  if lead is None or not lead.status or float(v_ego) < FOLLOW_MATCHED_MIN_SPEED:
+def _matched(lead, v_ego: float, t_follow: float, *, min_speed: float = FOLLOW_MATCHED_MIN_SPEED,
+             min_model_prob: float | None = None) -> bool:
+  if lead is None or not lead.status or float(v_ego) < float(min_speed):
     return False
 
   relative_speed = float(v_ego) - float(lead.vLead)
   if not (-1.2 <= relative_speed <= 2.2) or _lead_brake(lead) > FOLLOW_MAX_LEAD_BRAKE:
     return False
 
-  radar = bool(getattr(lead, "radar", False))
-  if not radar and not is_radarless_matched_follow_window(
-    v_ego, lead.dRel, lead.vLead, t_follow,
-    radar=False, lead_brake=_lead_brake(lead), lead_prob=_lead_prob(lead),
-  ):
-    return False
+  if not bool(getattr(lead, "radar", False)):
+    lead_prob = _lead_prob(lead)
+    if (not np.isfinite(lead_prob) or
+        (min_model_prob is not None and lead_prob < float(min_model_prob)) or
+        not is_radarless_matched_follow_window(
+          v_ego, lead.dRel, lead.vLead, t_follow,
+          radar=False, lead_brake=_lead_brake(lead), lead_prob=lead_prob,
+          min_speed=min_speed,
+        )):
+      return False
 
   headway = _headway(lead, v_ego)
   return max(1.05, float(t_follow) - 0.35) <= headway <= float(t_follow) + 0.90
@@ -157,8 +164,10 @@ def _catchup_cap(lead, v_ego: float, t_follow: float, *, source: str, tracking: 
   return min(1.5, cap)
 
 
-def _matched_brake_floor(lead, v_ego: float, t_follow: float) -> float | None:
-  if lead is None or not _matched(lead, v_ego, t_follow):
+def _matched_brake_floor(lead, v_ego: float, t_follow: float, *, matched: bool | None = None) -> float | None:
+  if matched is None:
+    matched = _matched(lead, v_ego, t_follow)
+  if lead is None or not matched:
     return None
 
   relative_speed = float(v_ego) - float(lead.vLead)
@@ -196,9 +205,12 @@ def _transition_target(lead, v_ego: float, t_follow: float, previous: float, tar
   return limited if abs(limited - float(target)) > 1e-6 else None
 
 
-def _steady_follow_deadband(lead, v_ego: float, t_follow: float, previous: float, target: float) -> float:
+def _steady_follow_deadband(lead, v_ego: float, t_follow: float, previous: float, target: float,
+                            *, matched: bool | None = None) -> float:
   """Remove only small sign reversals in an already matched, non-urgent follow."""
-  if not _matched(lead, v_ego, t_follow):
+  if matched is None:
+    matched = _matched(lead, v_ego, t_follow)
+  if not matched:
     return float(target)
   if float(lead.vLead) - float(v_ego) > 0.15:
     return float(target)
@@ -275,7 +287,12 @@ def apply(lead_one, lead_two, *, source: str, active: bool, v_ego: float, t_foll
     pace_match_cap = _ascent_pace_match_accel_cap(lead, v_ego)
     if pace_match_cap is not None:
       cap = pace_match_cap if cap is None else min(cap, pace_match_cap)
-  floor = _matched_brake_floor(lead, v_ego, t_follow)
+  matched = _matched(
+    lead, v_ego, t_follow,
+    min_speed=ASCENT_MATCHED_MIN_SPEED if ascent_pace_match else FOLLOW_MATCHED_MIN_SPEED,
+    min_model_prob=ASCENT_MATCHED_MIN_MODEL_PROB if ascent_pace_match else None,
+  )
+  floor = _matched_brake_floor(lead, v_ego, t_follow, matched=matched)
   target = float(raw_target)
   if floor is not None:
     target = max(target, floor)
@@ -286,7 +303,9 @@ def apply(lead_one, lead_two, *, source: str, active: bool, v_ego: float, t_foll
     if creep_cap is not None:
       cap = creep_cap if cap is None else min(cap, creep_cap)
       target = min(target, creep_cap)
-  deadband_target = _steady_follow_deadband(lead, v_ego, t_follow, previous_target, target)
+  deadband_target = _steady_follow_deadband(
+    lead, v_ego, t_follow, previous_target, target, matched=matched,
+  )
   if deadband_target != target:
     target = deadband_target
   else:

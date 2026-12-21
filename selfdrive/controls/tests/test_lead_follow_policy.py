@@ -185,6 +185,61 @@ def test_ascent_pace_match_caps_positive_acceleration_when_lead_is_slower():
   assert result.target == pytest.approx(0.0)
 
 
+def test_ascent_stable_follow_at_medium_speed_limits_nonurgent_braking():
+  result = run(
+    lead(d_rel=17.4, v_lead=12.0, model_prob=0.999),
+    v_ego=12.0,
+    raw=-0.8,
+    ascent_pace_match=True,
+  )
+
+  assert -0.32 <= result.target < 0.0
+
+
+def test_ascent_stable_follow_at_medium_speed_deadbands_small_reversal():
+  result = run(
+    lead(d_rel=17.4, v_lead=12.0, model_prob=0.999),
+    v_ego=12.0,
+    previous=0.2,
+    raw=-0.2,
+    ascent_pace_match=True,
+  )
+
+  assert result.target == pytest.approx(0.0)
+
+
+def test_ascent_medium_speed_match_does_not_relax_lead_braking():
+  result = run(
+    lead(d_rel=17.4, v_lead=12.0, a_lead=-0.8, model_prob=0.999),
+    v_ego=12.0,
+    raw=-0.8,
+    ascent_pace_match=True,
+  )
+
+  assert result.target == pytest.approx(-0.8)
+
+
+def test_ascent_medium_speed_match_requires_confident_vision_lead():
+  result = run(
+    lead(d_rel=17.4, v_lead=12.0, model_prob=0.90),
+    v_ego=12.0,
+    raw=-0.8,
+    ascent_pace_match=True,
+  )
+
+  assert result.target == pytest.approx(-0.8)
+
+
+def test_medium_speed_match_extension_is_ascent_only():
+  result = run(
+    lead(d_rel=17.4, v_lead=12.0, model_prob=0.999),
+    v_ego=12.0,
+    raw=-0.8,
+  )
+
+  assert result.target == pytest.approx(-0.8)
+
+
 def test_ascent_pace_match_scales_acceleration_to_lead_speed_difference():
   result = run(lead(d_rel=100.0, v_lead=25.0, radar=True), v_ego=24.0,
                raw=1.0, ascent_pace_match=True)
