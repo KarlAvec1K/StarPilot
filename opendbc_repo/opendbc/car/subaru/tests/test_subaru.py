@@ -9,7 +9,7 @@ from opendbc.car import Bus, fw_versions, gen_empty_fingerprint, structs
 from opendbc.car.fw_query_definitions import StdQueries
 from opendbc.car.subaru import subarucan
 from opendbc.car.subaru.carcontroller import CarController, _ASCENT_AOL_ARM_FRAMES, _ascent_adaptive_accel_request, \
-  _throttle_max_for_car
+  _ascent_longitudinal_command, _throttle_max_for_car
 from opendbc.car.subaru.carstate import CarState
 from opendbc.car.subaru.fingerprints import FW_VERSIONS
 from opendbc.car.fw_versions import match_fw_to_car
@@ -80,6 +80,72 @@ def test_ascent_high_speed_feedforward_continues_to_120_kph():
   assert speed_bp[-1] == pytest.approx(120 / 3.6)
   assert throttle_base[-1] == 3300
   assert rpm_base[-1] == 2250
+
+
+def test_ascent_coast_bridge_latches_without_pressure_step_and_releases_smoothly():
+  command = _ascent_longitudinal_command
+  args = dict(measured_accel=0.0, v_ego=106 / 3.6, filtered_error=0.0, dt=0.01, long_active=True)
+
+  throttle, rpm, brake, error, latched, anchor = command(
+    -0.203, brake_latched=False, throttle_zero_anchor=-0.20, **args,
+  )
+  assert (brake, latched) == (1, True)
+  assert anchor == pytest.approx(-0.15)
+  assert (throttle, rpm, error) == (1818, 600, 0.0)
+
+  repeated = command(-0.203, brake_latched=latched, throttle_zero_anchor=anchor, **args)
+  assert repeated[2:3] == (1,)
+  assert repeated[4] is True
+  assert repeated[5] == pytest.approx(-0.15)
+
+  # The latch holds one quantized count in the release band, then releases at -0.15.
+  held = command(-0.18, brake_latched=True, throttle_zero_anchor=-0.15, **args)
+  assert held[2] == 1
+  assert held[4] is True
+  assert held[5] == pytest.approx(-0.15)
+  released = command(-0.15, brake_latched=True, throttle_zero_anchor=-0.15, **args)
+  assert released[2] == 0
+  assert released[4] is False
+  assert released[5] == pytest.approx(-0.15)
+  assert released[:2] == (1818, 600)
+
+  # After release, the separate throttle anchor stays at -0.15 until accel reaches zero.
+  recovered = command(-0.075, brake_latched=False, throttle_zero_anchor=-0.15, **args)
+  assert recovered[2] == 0
+  assert recovered[4] is False
+  assert recovered[5] == pytest.approx(-0.15)
+  assert recovered[0] > 1818
+
+  recrossed = command(-0.18, brake_latched=False, throttle_zero_anchor=-0.15, **args)
+  assert recrossed[:3] == (1818, 600, 0)
+  assert recrossed[4] is False
+  assert recrossed[5] == pytest.approx(-0.15)
+
+
+def test_ascent_coast_bridge_quantization_and_long_inactive_reset():
+  args = dict(measured_accel=0.0, v_ego=106 / 3.6, filtered_error=0.0, dt=0.01)
+
+  below_quantized_entry = _ascent_longitudinal_command(
+    -0.202, brake_latched=False, throttle_zero_anchor=-0.20, long_active=True, **args,
+  )
+  assert below_quantized_entry[2:5] == (0, 0.0, False)
+
+  inactive = _ascent_longitudinal_command(
+    -0.1, brake_latched=True, throttle_zero_anchor=-0.15, long_active=False, **args,
+  )
+  assert inactive == (CarControllerParams.THROTTLE_INACTIVE, CarControllerParams.RPM_MIN,
+                      CarControllerParams.BRAKE_MIN, 0.0, False, -0.20)
+
+
+def test_ascent_coast_bridge_preserves_positive_feedforward_path():
+  throttle, rpm, brake, error, latched, anchor = _ascent_longitudinal_command(
+    requested_accel=0.4, measured_accel=0.4, v_ego=110 / 3.6, filtered_error=0.0, dt=0.01,
+    brake_latched=False, throttle_zero_anchor=-0.20, long_active=True,
+  )
+  assert (throttle, rpm, brake) == (3496, 2600, 0)
+  assert error == pytest.approx(0.0)
+  assert not latched
+  assert anchor == -0.20
 
 
 def make_sng_controller(flags=0, prev_close_distance=4.0):

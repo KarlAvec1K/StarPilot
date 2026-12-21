@@ -28,6 +28,9 @@ _ASCENT_ACCEL_FEEDBACK_FULL_SPEED = 80.0 / 3.6
 _ASCENT_ACCEL_FEEDBACK_TIME_CONSTANT = 0.75
 _ASCENT_ACCEL_FEEDBACK_GAIN = 1.5
 _ASCENT_ACCEL_FEEDBACK_MAX_CORRECTION = 0.65
+_ASCENT_BRAKE_ENTRY_ACCEL = -0.20
+_ASCENT_BRAKE_HYSTERESIS = 0.05
+_ASCENT_BRAKE_RELEASE_ACCEL = _ASCENT_BRAKE_ENTRY_ACCEL + _ASCENT_BRAKE_HYSTERESIS
 _STOP_START_STARTUP_DELAY_FRAMES = 100
 # StarPilot's first populated toggle message can arrive several seconds after
 # the car controller starts while fingerprinting and settings settle.
@@ -65,6 +68,72 @@ def _ascent_adaptive_accel_request(requested_accel, measured_accel, v_ego, filte
   return requested_accel + correction, filtered_error
 
 
+def _ascent_longitudinal_command(requested_accel, measured_accel, v_ego, filtered_error, dt,
+                                 brake_latched, throttle_zero_anchor, long_active):
+  """Map Ascent acceleration to throttle/RPM/brake with a stateful coast bridge."""
+  if not long_active:
+    return (CarControllerParams.THROTTLE_INACTIVE, CarControllerParams.RPM_MIN,
+            CarControllerParams.BRAKE_MIN, 0.0, False, _ASCENT_BRAKE_ENTRY_ACCEL)
+
+  if not math.isfinite(requested_accel):
+    requested_accel = 0.0
+    brake_latched = False
+
+  brake_raw = 0.0
+  if requested_accel < _ASCENT_BRAKE_ENTRY_ACCEL:
+    brake_raw = float(np.interp(requested_accel, [-3.5, _ASCENT_BRAKE_ENTRY_ACCEL],
+                                [CarControllerParams.BRAKE_MAX, 0.0]))
+  brake_quantized = int(round(brake_raw))
+
+  if brake_latched:
+    if requested_accel < _ASCENT_BRAKE_RELEASE_ACCEL:
+      brake_value = max(1, brake_quantized)
+    else:
+      brake_latched = False
+      brake_value = 0
+  else:
+    brake_value = max(0, brake_quantized)
+    brake_latched = brake_value > 0
+
+  if brake_latched:
+    throttle_zero_anchor = _ASCENT_BRAKE_RELEASE_ACCEL
+  elif requested_accel >= 0.0:
+    throttle_zero_anchor = _ASCENT_BRAKE_ENTRY_ACCEL
+
+  throttle_base = float(np.interp(v_ego, CarControllerParams.ASCENT_LONG_SPEED_BP,
+                                  CarControllerParams.ASCENT_THROTTLE_BASE_V))
+  rpm_base = float(np.interp(v_ego, CarControllerParams.ASCENT_LONG_SPEED_BP,
+                             CarControllerParams.ASCENT_RPM_BASE_V))
+
+  if brake_value > 0:
+    throttle = CarControllerParams.THROTTLE_INACTIVE
+    rpm = CarControllerParams.RPM_INACTIVE
+    filtered_error = 0.0
+  elif requested_accel >= 0.0:
+    accel_ff, filtered_error = _ascent_adaptive_accel_request(
+      requested_accel, measured_accel, v_ego, filtered_error, dt,
+    )
+    accel_ff = np.clip(accel_ff, 0.0, 2.0)
+    throttle = int(round(throttle_base + accel_ff * CarControllerParams.ASCENT_THROTTLE_ACCEL_GAIN))
+    rpm = int(round(rpm_base + accel_ff * CarControllerParams.ASCENT_RPM_ACCEL_GAIN))
+  elif requested_accel > throttle_zero_anchor:
+    ratio = (requested_accel - throttle_zero_anchor) / (0.0 - throttle_zero_anchor)
+    throttle = int(round(np.interp(ratio, [0.0, 1.0],
+                                   [CarControllerParams.THROTTLE_INACTIVE, throttle_base])))
+    rpm = int(round(np.interp(ratio, [0.0, 1.0],
+                              [CarControllerParams.RPM_INACTIVE, rpm_base])))
+    filtered_error = 0.0
+  else:
+    throttle = CarControllerParams.THROTTLE_INACTIVE
+    rpm = CarControllerParams.RPM_INACTIVE
+    filtered_error = 0.0
+
+  throttle = int(np.clip(throttle, CarControllerParams.THROTTLE_MIN, CarControllerParams.ASCENT_THROTTLE_MAX))
+  rpm = int(np.clip(rpm, CarControllerParams.RPM_MIN, CarControllerParams.RPM_MAX))
+  brake_value = int(np.clip(brake_value, CarControllerParams.BRAKE_MIN, CarControllerParams.BRAKE_MAX))
+  return throttle, rpm, brake_value, filtered_error, brake_latched, throttle_zero_anchor
+
+
 def get_safety_CP():
   from opendbc.car.subaru.interface import CarInterface
   return CarInterface.get_non_essential_params("SUBARU_ASCENT")
@@ -83,6 +152,9 @@ class CarController(CarControllerBase):
     self.ascent_aol_arm_frames = 0
     self.ascent_es_distance_counter_last = None
     self.ascent_lkas_alert_counter_last = None
+    self.ascent_brake_latched = False
+    self.ascent_throttle_zero_anchor = _ASCENT_BRAKE_ENTRY_ACCEL
+    self.ascent_accel_feedback_error = 0.0
 
     self.cruise_button_prev = 0
     self.steer_rate_counter = 0
@@ -382,32 +454,16 @@ class CarController(CarControllerBase):
 
     # *** longitudinal ***
 
-    if CC.longActive:
-      # The generic Subaru alpha-long mapping is acceleration-only. OEM EyeSight
-      # data from this Ascent shows a strong speed-dependent feed-forward need:
-      # at highway speeds the generic 1818/600 zero-accel command is far below
-      # the stock Cruise_Throttle / Cruise_RPM required to maintain speed.
-      #
-      # First validation patch: only alter non-negative acceleration commands on
-      # the 2019-21 Ascent. Braking and all other Subaru platforms stay unchanged.
-      if self.CP.carFingerprint == CAR.SUBARU_ASCENT and actuators.accel >= 0.0:
-        accel_ff, self.ascent_accel_feedback_error = _ascent_adaptive_accel_request(
-          actuators.accel, CS.out.aEgo, CS.out.vEgo, self.ascent_accel_feedback_error, DT_CTRL,
-        )
-        accel_ff = np.clip(accel_ff, 0.0, 2.0)
-        throttle_base = np.interp(CS.out.vEgo, CarControllerParams.ASCENT_LONG_SPEED_BP,
-                                  CarControllerParams.ASCENT_THROTTLE_BASE_V)
-        rpm_base = np.interp(CS.out.vEgo, CarControllerParams.ASCENT_LONG_SPEED_BP,
-                             CarControllerParams.ASCENT_RPM_BASE_V)
-
-        apply_throttle = int(round(throttle_base + accel_ff * CarControllerParams.ASCENT_THROTTLE_ACCEL_GAIN))
-        apply_rpm = int(round(rpm_base + accel_ff * CarControllerParams.ASCENT_RPM_ACCEL_GAIN))
-      else:
-        if self.CP.carFingerprint == CAR.SUBARU_ASCENT:
-          self.ascent_accel_feedback_error = 0.0
-        apply_throttle = int(round(np.interp(actuators.accel, CarControllerParams.THROTTLE_LOOKUP_BP, CarControllerParams.THROTTLE_LOOKUP_V)))
-        apply_rpm = int(round(np.interp(actuators.accel, CarControllerParams.RPM_LOOKUP_BP, CarControllerParams.RPM_LOOKUP_V)))
-
+    if self.CP.carFingerprint == CAR.SUBARU_ASCENT:
+      (cruise_throttle, cruise_rpm, cruise_brake,
+       self.ascent_accel_feedback_error, self.ascent_brake_latched,
+       self.ascent_throttle_zero_anchor) = _ascent_longitudinal_command(
+        actuators.accel, CS.out.aEgo, CS.out.vEgo, self.ascent_accel_feedback_error, DT_CTRL,
+        self.ascent_brake_latched, self.ascent_throttle_zero_anchor, CC.longActive,
+      )
+    elif CC.longActive:
+      apply_throttle = int(round(np.interp(actuators.accel, CarControllerParams.THROTTLE_LOOKUP_BP, CarControllerParams.THROTTLE_LOOKUP_V)))
+      apply_rpm = int(round(np.interp(actuators.accel, CarControllerParams.RPM_LOOKUP_BP, CarControllerParams.RPM_LOOKUP_V)))
       apply_brake = int(round(np.interp(actuators.accel, CarControllerParams.BRAKE_LOOKUP_BP, CarControllerParams.BRAKE_LOOKUP_V)))
 
       # limit min and max values
@@ -416,7 +472,6 @@ class CarController(CarControllerBase):
       cruise_rpm = np.clip(apply_rpm, CarControllerParams.RPM_MIN, CarControllerParams.RPM_MAX)
       cruise_brake = np.clip(apply_brake, CarControllerParams.BRAKE_MIN, CarControllerParams.BRAKE_MAX)
     else:
-      self.ascent_accel_feedback_error = 0.0
       cruise_throttle = CarControllerParams.THROTTLE_INACTIVE
       cruise_rpm = CarControllerParams.RPM_MIN
       cruise_brake = CarControllerParams.BRAKE_MIN
