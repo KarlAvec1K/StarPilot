@@ -46,6 +46,12 @@ ASCENT_PACE_MATCH_MAX_ACCEL = 0.60
 ASCENT_PACE_MATCH_SPEED_DEADBAND = 0.15
 ASCENT_MATCHED_MIN_SPEED = 8.0
 ASCENT_MATCHED_MIN_MODEL_PROB = 0.95
+ASCENT_URBAN_BLEND_START = 3.0
+ASCENT_URBAN_BLEND_FULL = 4.0
+ASCENT_URBAN_PACE_BLEND_START = 6.5
+ASCENT_URBAN_MAX_ACCEL = 0.60
+ASCENT_URBAN_REL_SPEED_GAIN = 0.45
+ASCENT_URBAN_GAP_GAIN = 0.10
 
 
 @dataclass(frozen=True)
@@ -270,6 +276,42 @@ def _ascent_pace_match_accel_cap(lead, v_ego: float) -> float | None:
   return min(ASCENT_PACE_MATCH_MAX_ACCEL, ASCENT_PACE_MATCH_SPEED_GAIN * relative_speed)
 
 
+def _ascent_urban_follow_cap(lead, v_ego: float, t_follow: float, target: float) -> float | None:
+  """Taper positive requests near a moving vision lead. Never relax braking."""
+  if lead is None or not lead.status or bool(getattr(lead, "radar", False)) or target <= 0.0:
+    return None
+  if not ASCENT_URBAN_BLEND_START < v_ego < ASCENT_PACE_MATCH_MIN_SPEED:
+    return None
+  v_lead = float(lead.vLead)
+  distance = float(lead.dRel)
+  lead_accel = float(getattr(lead, "aLeadK", 0.0))
+  probability = _lead_prob(lead)
+  if not all(np.isfinite(x) for x in (v_ego, v_lead, distance, lead_accel, probability, t_follow, target)):
+    return None
+  if (v_lead < 1.0 or distance <= 0.0 or t_follow <= 0.0 or
+      probability < ASCENT_PACE_MATCH_MIN_MODEL_PROB or
+      max(0.0, -lead_accel) > ASCENT_PACE_MATCH_MAX_LEAD_BRAKE):
+    return None
+
+  gap_error = distance - float(desired_follow_distance(v_ego, v_lead, t_follow))
+  relative_speed = v_lead - v_ego
+  urban_cap = float(np.clip(ASCENT_URBAN_REL_SPEED_GAIN * relative_speed +
+                            ASCENT_URBAN_GAP_GAIN * gap_error, 0.0, ASCENT_URBAN_MAX_ACCEL))
+  # Fade the cap when the lead is far beyond the desired gap.
+  gap_weight = float(np.clip((8.0 - gap_error) / 4.0, 0.0, 1.0))
+  urban_target = target + gap_weight * (min(target, urban_cap) - target)
+  # Join the existing pace cap continuously at its 8 m/s entry point.
+  pace_cap = 0.0 if relative_speed <= ASCENT_PACE_MATCH_SPEED_DEADBAND else min(
+    ASCENT_PACE_MATCH_MAX_ACCEL, ASCENT_PACE_MATCH_SPEED_GAIN * relative_speed)
+  pace_weight = float(np.clip((v_ego - ASCENT_URBAN_PACE_BLEND_START) /
+                              (ASCENT_PACE_MATCH_MIN_SPEED - ASCENT_URBAN_PACE_BLEND_START), 0.0, 1.0))
+  blended = urban_target + pace_weight * (min(target, pace_cap) - urban_target)
+  entry = float(np.clip((v_ego - ASCENT_URBAN_BLEND_START) /
+                        (ASCENT_URBAN_BLEND_FULL - ASCENT_URBAN_BLEND_START), 0.0, 1.0))
+  cap = target + entry * (blended - target)
+  return cap if cap < target else None
+
+
 def apply(lead_one, lead_two, *, source: str, active: bool, v_ego: float, t_follow: float,
           previous_target: float, raw_target: float, tracking: bool, post_departure: bool,
           blocked: bool, panic_bypass: bool, ascent_creep: bool = False,
@@ -287,6 +329,10 @@ def apply(lead_one, lead_two, *, source: str, active: bool, v_ego: float, t_foll
     pace_match_cap = _ascent_pace_match_accel_cap(lead, v_ego)
     if pace_match_cap is not None:
       cap = pace_match_cap if cap is None else min(cap, pace_match_cap)
+    if tracking and source in ("lead0", "lead1"):
+      urban_cap = _ascent_urban_follow_cap(lead, v_ego, t_follow, float(raw_target))
+      if urban_cap is not None:
+        cap = urban_cap if cap is None else min(cap, urban_cap)
   matched = _matched(
     lead, v_ego, t_follow,
     min_speed=ASCENT_MATCHED_MIN_SPEED if ascent_pace_match else FOLLOW_MATCHED_MIN_SPEED,

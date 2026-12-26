@@ -289,3 +289,53 @@ def test_ascent_pace_match_requires_confident_vision_lead_and_street_speed():
   assert invalid_confidence.target == pytest.approx(0.55)
   assert low_speed.accel_cap is None
   assert low_speed.target == pytest.approx(0.55)
+
+
+def test_ascent_urban_follow_limits_positive_surge_near_desired_gap():
+  result = run(lead(d_rel=13.25, v_lead=5.0), v_ego=5.0, raw=0.6,
+               ascent_pace_match=True)
+  assert result.accel_cap == pytest.approx(0.0)
+  assert result.target == pytest.approx(0.0)
+
+
+def test_ascent_urban_follow_allows_progressive_acceleration_with_more_gap():
+  near = run(lead(d_rel=13.25, v_lead=5.0), v_ego=5.0, raw=0.6, ascent_pace_match=True)
+  opening = run(lead(d_rel=17.25, v_lead=5.0), v_ego=5.0, raw=0.6, ascent_pace_match=True)
+  assert 0.0 < opening.target <= 0.6
+  assert opening.target > near.target
+
+
+@pytest.mark.parametrize('raw', [-1.2, -0.4, -0.01, 0.0])
+def test_ascent_urban_follow_never_relaxes_braking(raw):
+  result = run(lead(d_rel=13.25, v_lead=5.0), v_ego=5.0, raw=raw, ascent_pace_match=True)
+  assert result.target == pytest.approx(raw)
+
+
+@pytest.mark.parametrize('kwargs', [
+  {'ascent_pace_match': False},
+  {'ascent_pace_match': True, 'blocked': True},
+  {'ascent_pace_match': True, 'panic': True},
+  {'ascent_pace_match': True, 'post_departure': True},
+  {'ascent_pace_match': True, 'source': 'cruise'},
+])
+def test_ascent_urban_follow_respects_existing_bypasses(kwargs):
+  result = run(lead(d_rel=13.25, v_lead=5.0), v_ego=5.0, raw=0.6, **kwargs)
+  assert result.target == pytest.approx(0.6)
+  assert result.accel_cap is None
+
+
+@pytest.mark.parametrize('lead_kwargs', [
+  {'model_prob': 0.90}, {'model_prob': float('nan')}, {'a_lead': -0.8},
+  {'v_lead': 0.0}, {'radar': True},
+])
+def test_ascent_urban_follow_leaves_unqualified_leads_unchanged(lead_kwargs):
+  values = {'d_rel': 13.25, 'v_lead': 5.0, **lead_kwargs}
+  result = run(lead(**values), v_ego=5.0, raw=0.6, ascent_pace_match=True)
+  assert result.target == pytest.approx(0.6)
+  assert result.accel_cap is None
+
+
+def test_ascent_urban_follow_joins_existing_pace_cap_at_eight_mps():
+  below = run(lead(d_rel=17.6, v_lead=8.0), v_ego=7.999, raw=0.6, ascent_pace_match=True)
+  above = run(lead(d_rel=17.6, v_lead=8.0), v_ego=8.0, raw=0.6, ascent_pace_match=True)
+  assert below.target == pytest.approx(above.target, abs=0.002)
